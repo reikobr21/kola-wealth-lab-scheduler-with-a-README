@@ -1,0 +1,83 @@
+name: Wealth Lab market refresh
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '0,15,30,45 13-20 * * 1-5'
+permissions: {}
+concurrency:
+  group: wealth-lab-market-refresh
+  cancel-in-progress: false
+jobs:
+  refresh:
+    if: github.event_name == 'workflow_dispatch' || vars.WEALTH_LAB_REFRESH_ENABLED == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      WEALTH_LAB_SITE_URL: https://kola-options-classroom.jocosetoucan2.chatgpt.site
+      WEALTH_LAB_SITE_ACCESS: ${{ secrets.WEALTH_LAB_SITE_ACCESS }}
+    steps:
+      - name: Verify VTI and refresh due quotes
+        shell: bash
+        run: |
+          python3 - <<'PYTHON'
+          """GitHub runner client. The only secret is Site service access, never the Twelve Data key."""
+          import os,json,time,urllib.request,urllib.error
+          class SameOriginRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self,request,fp,code,msg,headers,newurl):
+                  from urllib.parse import urlparse
+                  if urlparse(newurl).netloc != urlparse(request.full_url).netloc or not newurl.startswith('https://'):
+                      raise urllib.error.HTTPError(request.full_url,403,'Cross-origin redirect blocked',headers,fp)
+                  return super().redirect_request(request,fp,code,msg,headers,newurl)
+          opener=urllib.request.build_opener(SameOriginRedirect())
+          origin=os.environ['WEALTH_LAB_SITE_URL'].rstrip('/')
+          access=os.environ['WEALTH_LAB_SITE_ACCESS']
+          if not access:raise SystemExit('Setup incomplete: WEALTH_LAB_SITE_ACCESS must be stored as an encrypted Actions secret. Do not put credentials in workflow code.')
+          if not origin.startswith('https://') or not origin.endswith('.chatgpt.site'):
+              raise SystemExit('Use the verified HTTPS Wealth Lab Site URL.')
+          def call(path,payload=None):
+              headers={'OAI-Sites-Authorization':'Bearer '+access,'Origin':origin,'Accept':'application/json'}
+              body=None
+              if payload is not None:
+                  headers['Content-Type']='application/json';body=json.dumps(payload).encode()
+              req=urllib.request.Request(origin+'/api/market/'+path,data=body,headers=headers)
+              try:
+                  with opener.open(req,timeout=15) as result:return json.loads(result.read())
+              except urllib.error.HTTPError as error:
+                  raise SystemExit('Private Site request failed with HTTP '+str(error.code)+'. No credentials printed.')
+              except (ValueError,urllib.error.URLError,TimeoutError):
+                  raise SystemExit('Private Site could not be reached or returned an invalid response.')
+          start=time.monotonic()
+          status=call('status')
+          if not status.get('configured'):raise SystemExit('Existing provider key is not configured in Wealth Lab.')
+          # Recheck due data even when an older connection test passed.
+          # Cached status alone is not a fresh provider verification.
+          for attempt in range(5):
+              response=call('tick',{'mode':'test'})
+              if not response.get('ok'):raise SystemExit('VTI test failed: '+str(response.get('code','unknown')))
+              status=call('status')
+              quote=next((q for q in status.get('quotes',[]) if q.get('symbol')=='VTI'),{})
+              history=call('history?symbol=VTI').get('history')
+              fresh=quote.get('freshness')=='Fetched within 15 minutes'
+              history_checked=history and history.get('sessionDay')==status.get('session',{}).get('day')
+              if status.get('verifiedVTI') and fresh and history_checked and status.get('quota',{}).get('provider'):break
+              if attempt<4:time.sleep(12)
+          else:raise SystemExit('Fresh VTI quote/history verification incomplete; inspect quota and provider errors.')
+          status=call('status')
+          quote=next((q for q in status.get('quotes',[]) if q.get('symbol')=='VTI'),{})
+          history=call('history?symbol=VTI').get('history')
+          print(json.dumps({'event':'VTI_VERIFICATION','source':'Twelve Data','actual_price':quote.get('price'),'provider_interval_start':quote.get('asOf'),'quote_fetched':quote.get('fetchedAt'),'historical_bars':len(history.get('bars',[])) if history else 0,'latest_daily_bar':history.get('bars',[])[-1].get('date') if history and history.get('bars') else None}))
+          if not status.get('verifiedVTI'):raise SystemExit('VTI quote and history have not both been verified.')
+          if not status.get('session',{}).get('open'):
+              print('Outside regular US market hours. No watchlist quote refresh performed.');raise SystemExit(0)
+          call('enable',{})
+          start=time.monotonic()  # Separate bounded watchlist phase from VTI checks.
+          for batch in range(3):
+              if time.monotonic()-start>160:raise SystemExit('Run time safety limit reached; cached actual data preserved.')
+              response=call('scheduled-refresh',{})
+              print(json.dumps({'event':'WATCHLIST_REFRESH','batch':batch+1,**response}))
+              if not response.get('ok'):raise SystemExit('Provider error; no synthetic values substituted.')
+              if response.get('idle') and response.get('reason')=='All quotes are current':break
+              if batch<2:time.sleep(61)
+          status=call('status')
+          print(json.dumps({'event':'REFRESH_STATUS','actual_quotes':sum(q.get('price') is not None for q in status.get('quotes',[])),'app_credits_used':status.get('quota',{}).get('appUsed'),'last_success':status.get('lastSuccess')}))
+          PYTHON
