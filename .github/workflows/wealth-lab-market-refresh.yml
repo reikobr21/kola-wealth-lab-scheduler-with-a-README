@@ -65,7 +65,7 @@ jobs:
           status=call('status')
           quote=next((q for q in status.get('quotes',[]) if q.get('symbol')=='VTI'),{})
           history=call('history?symbol=VTI').get('history')
-          print(json.dumps({'event':'VTI_VERIFICATION','source':'Twelve Data','actual_price':quote.get('price'),'provider_interval_start':quote.get('asOf'),'quote_fetched':quote.get('fetchedAt'),'historical_bars':len(history.get('bars',[])) if history else 0,'latest_daily_bar':history.get('bars',[])[-1].get('date') if history and history.get('bars') else None}))
+          print(json.dumps({'event':'VTI_VERIFICATION','verified':bool(status.get('verifiedVTI')),'quote_fresh':quote.get('freshness')=='Fetched within 15 minutes','history_present':bool(history and history.get('bars')),'note':'Prices and historical bars remain in the private Wealth Lab; not published to public Actions logs.'}))
           if not status.get('verifiedVTI'):raise SystemExit('VTI quote and history have not both been verified.')
           if not status.get('session',{}).get('open'):
               print('Outside regular US market hours. No watchlist quote refresh performed.');raise SystemExit(0)
